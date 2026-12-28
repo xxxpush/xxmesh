@@ -4818,12 +4818,13 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 			     "\"hostname\":\"%s\",\"conn_type\":\"%s\",\"band\":\"%s\","
 			     "\"vap_role\":\"%s\",\"port_label\":\"%s\",\"phy_mode\":\"%s\","
 			     "\"signal\":%d,\"tx_mbps\":%u,\"rx_mbps\":%u,"
-			     "\"online_sec\":%u,\"roam_count\":%u}",
+			     "\"online_sec\":%u,\"roam_count\":%u,\"last_seen_ms\":%llu}",
 			     (c > 0U) ? "," : "", smac, sbss, cip,
 			     chost, ctype, cband, cvap, cport, cphy,
 			     (int)ci->signal_dbm, (unsigned)ci->tx_mbps,
 			     (unsigned)ci->rx_mbps, (unsigned)ci->online_sec,
-			     (unsigned)ci->roam_count);
+			     (unsigned)ci->roam_count,
+			     (unsigned long long)clients[c].last_seen_ms);
 		if (n < 0 || (size_t)n >= out_sz - pos - 8U)
 			return false;
 		pos += (size_t)n;

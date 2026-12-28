@@ -1834,6 +1834,44 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
 	return [];
 }
 
+/* Display-only conflict resolution. Never disconnect a station or change FDB. */
+function prefer_remote_wifi(local, remote, port, via, age_ms) {
+	return !!(local && remote && remote.conn_type == 'wifi' &&
+		length(via || '') && via == port && !is_wireless_bridge_port(via) &&
+		age_ms >= 0 && age_ms < 8000 && local.connected >= 10 && local.idle >= 5000);
+}
+
+/* iwinfo is hosted by rpcd itself; calling it here would deadlock. Only
+ * query iw on a conflicting interface, at most once per dashboard read. */
+function station_activity(ifname, cache) {
+	if (!match(ifname || '', /^[a-zA-Z0-9_.-]{1,15}$/))
+		return {};
+	if (cache[ifname])
+		return cache[ifname];
+	const stats = {};
+	cache[ifname] = stats;
+	const fp = popen(`iw dev ${shell_quote(ifname)} station dump 2>/dev/null`, 'r');
+	if (!fp)
+		return stats;
+	let cur = null;
+	for (let ln in split(fp.read('all') || '', '\n')) {
+		const hdr = match(ln, /^Station ([a-fA-F0-9:]{17}) /);
+		if (hdr) {
+			cur = { idle: -1, connected: -1 };
+			stats[lc(hdr[1])] = cur;
+		} else if (cur) {
+			const idle = match(ln, /^\s*inactive time:\s*(\d+) ms/);
+			const conn = match(ln, /^\s*connected time:\s*(\d+) seconds/);
+			if (idle)
+				cur.idle = +idle[1];
+			if (conn)
+				cur.connected = +conn[1];
+		}
+	}
+	fp.close();
+	return stats;
+}
+
 function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list, agent_info) {
 	const bridge = g.bridge || 'br-lan';
 	const net_maps = read_dhcp_arp_maps();
@@ -1918,11 +1956,6 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 
 	const ctrl_clients = [];
 	const ctrl_wifi_macs = {};
-	for (let c in wifi_info.wifi_clients) {
-		known_macs[c.mac] = true;
-		ctrl_wifi_macs[c.mac] = true;
-		push(ctrl_clients, c);
-	}
 
 	/* Pass 1: Collect remote node identity, mesh infrastructure MACs, and daemon-reported clients */
 	for (let r in (raw_nodes || [])) {
@@ -1938,6 +1971,38 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			if (valid_mac(rr))
 				mesh_macs[rr] = true;
 		}
+	}
+
+	const candidates = {};
+	const activity = {};
+	const owner = {};
+	const now_ms = int(1000 * (+split(readfile('/proc/uptime') || '0', ' ')[0]));
+	for (let r in (raw_nodes || [])) {
+		const am = lc(trim('' + (r.al_mac || r.node_id || '')));
+		if (!valid_mac(am) || am == ctrl_mac || !r.online || !fdb_map[am])
+			continue;
+		for (let rc in (type(r.clients) == 'array' ? r.clients : [])) {
+			const mac = lc(trim('' + (rc.mac || '')));
+			if (rc.conn_type != 'wifi' || fdb_map[mac] != fdb_map[am])
+				continue;
+			if (!rc.last_seen_ms)
+				continue;
+			const age = now_ms - (+rc.last_seen_ms);
+			if (age >= 0 && (!candidates[mac] || candidates[mac].age > age))
+				candidates[mac] = { node: am, via: fdb_map[am], sta: rc, age: age };
+		}
+	}
+	for (let c in wifi_info.wifi_clients) {
+		const other = candidates[c.mac];
+		if (other && !mesh_macs[c.mac] && prefer_remote_wifi(
+		    station_activity(c.ifname, activity)[c.mac], other.sta,
+		    fdb_map[c.mac], other.via, other.age)) {
+			owner[c.mac] = other.node;
+			continue;
+		}
+		known_macs[c.mac] = true;
+		ctrl_wifi_macs[c.mac] = true;
+		push(ctrl_clients, c);
 	}
 
 	for (let r in (raw_nodes || [])) {
@@ -1956,7 +2021,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		const r_clients = [];
 		for (let rc in (type(r.clients) == 'array' ? r.clients : [])) {
 			const cm_mac = lc(trim('' + (rc.mac || '')));
-			if (!valid_mac(cm_mac) || mesh_macs[cm_mac] || ctrl_wifi_macs[cm_mac])
+			if (!valid_mac(cm_mac) || mesh_macs[cm_mac] || ctrl_wifi_macs[cm_mac] ||
+			    (owner[cm_mac] && (owner[cm_mac] != am || !is_online_node || known_macs[cm_mac] || rc.conn_type != 'wifi')))
 				continue;
 			known_macs[cm_mac] = true;
 			const cm = client_meta[cm_mac] || {};
